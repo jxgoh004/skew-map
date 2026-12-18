@@ -1,7 +1,11 @@
 """Skew map data pipeline - zero-cost sources only.
 
-Options (per-contract IV + delta): CBOE delayed quotes (free, ~15 min delayed, unofficial endpoint).
+Options (bid/ask per contract):   Yahoo Finance via yfinance (free, delayed, unofficial).
+                                   IV and delta are solved here from the quote (Black-Scholes).
 Prices / volume / earnings dates:  Yahoo Finance via yfinance (free, unofficial).
+
+Until 2026-11-19 the options side came from Cboe's delayed-quote feed. Cboe then moved that feed to a host
+that refuses automated clients (HTTP 403), so every chain came back "unavailable" and the run aborted.
 
 Run:  python build_data.py            (full universe)
       python build_data.py --quick    (watchlist + indices only)
@@ -13,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import re
 import statistics
 import sys
@@ -20,30 +25,119 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import requests
-
 ROOT = Path(__file__).parent
 OUT = ROOT / "site" / "data"
 HIST = OUT / "history"
-CBOE = "https://cdn.cboe.com/api/global/delayed_quotes/options/{}.json"
-UA = {"User-Agent": "Mozilla/5.0 (skew-map; personal research)"}
+RATE = 0.04  # flat risk-free rate for the Black-Scholes solve; skew is insensitive to it at 25-60 DTE
 OPT_RE = re.compile(r"^([A-Z.]+?)(\d{6})([CP])(\d{8})$")
 
 
 # ---------- options ----------
 
-def fetch_chain(symbol: str) -> dict | None:
-    sym = symbol.replace(".", "")  # CBOE: BRK.B -> BRKB
-    for attempt in range(4):
+def norm_cdf(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def bs(cp: str, spot: float, k: float, t: float, vol: float) -> tuple[float, float]:
+    """Black-Scholes (price, delta), no dividends."""
+    d1 = (math.log(spot / k) + (RATE + vol * vol / 2) * t) / (vol * math.sqrt(t))
+    d2 = d1 - vol * math.sqrt(t)
+    disc = k * math.exp(-RATE * t)
+    if cp == "C":
+        return spot * norm_cdf(d1) - disc * norm_cdf(d2), norm_cdf(d1)
+    return disc * norm_cdf(-d2) - spot * norm_cdf(-d1), norm_cdf(d1) - 1
+
+
+def implied_vol(cp: str, spot: float, k: float, t: float, price: float) -> float | None:
+    """Bisection on Black-Scholes; None when the price is outside what any vol in 1%-500% produces."""
+    lo, hi = 0.01, 5.0
+    if not (bs(cp, spot, k, t, lo)[0] < price < bs(cp, spot, k, t, hi)[0]):
+        return None
+    for _ in range(50):
+        mid = (lo + hi) / 2
+        if bs(cp, spot, k, t, mid)[0] < price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def quote_time(underlying: dict) -> dt.datetime | None:
+    ts = underlying.get("regularMarketTime")
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None) if ts else None
+
+
+def session_date() -> dt.date | None:
+    """Date of the latest US session, read off SPY's quote (its UTC date equals the New York date)."""
+    import yfinance as yf
+    for attempt in range(3):
         try:
-            r = requests.get(CBOE.format(sym), headers=UA, timeout=40)
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code == 404:  # no listed options for this symbol
-                return None
-        except (requests.RequestException, ValueError):
+            tk = yf.Ticker("SPY")
+            when = quote_time(tk.option_chain(tk.options[0]).underlying)
+            if when:
+                return when.date()
+        except Exception:
             pass
-        time.sleep(3 * (attempt + 1))  # rate limits and transient blocks: back off and retry
+        time.sleep(3 * (attempt + 1))
+    return None
+
+
+def fetch_chain(symbol: str, today: dt.date, cfg: dict) -> dict | None:
+    """The one monthly expiry the map uses, shaped like the old Cboe payload so analyse_chain is unchanged."""
+    import yfinance as yf
+
+    ysym = symbol.replace(".", "-")  # Yahoo: BRK.B -> BRK-B
+    for attempt in range(3):
+        try:
+            tk = yf.Ticker(ysym)
+            expiries = [dt.date.fromisoformat(e) for e in tk.options]
+            if not expiries:  # no listed options for this symbol
+                return None
+            exp = pick_expiry(expiries, today, cfg)
+            when = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+            data: dict = {"current_price": None, "iv30": None, "options": []}
+            if exp:
+                ch = tk.option_chain(exp.isoformat())
+                spot = ch.underlying.get("regularMarketPrice")
+                when = quote_time(ch.underlying) or when
+                data["current_price"] = spot
+                t = max((exp - today).days, 1) / 365
+                quotes = []
+                for cp, df in (("C", ch.calls), ("P", ch.puts)):
+                    for o in df.to_dict("records"):
+                        bid, ask = o.get("bid") or 0, o.get("ask") or 0
+                        if not (spot and bid > 0 and ask > 0):
+                            # Yahoo zeroes bid/ask some hours after the close; fall back to the session's last trade.
+                            last, traded = o.get("lastPrice") or 0, o.get("lastTradeDate")
+                            if not (spot and last > 0 and traded is not None and traded.date() == when.date()):
+                                continue
+                            bid = ask = last
+                        quotes.append((cp, o, bid, ask))
+                # Dividends before expiry lift put IV and sink call IV if ignored, which fakes skew. Put-call parity
+                # at the strike nearest spot gives the dividend-adjusted spot the market is actually pricing off.
+                mids: dict[float, dict[str, float]] = {}
+                for cp, o, bid, ask in quotes:
+                    mids.setdefault(o["strike"], {})[cp] = (bid + ask) / 2
+                both = [k for k, m in mids.items() if len(m) == 2]
+                adj = spot
+                if both:
+                    k = min(both, key=lambda k: abs(k - spot))
+                    implied = mids[k]["C"] - mids[k]["P"] + k * math.exp(-RATE * t)
+                    if abs(implied / spot - 1) < 0.05:  # anything further off is a bad quote, not a dividend
+                        adj = implied
+                for cp, o, bid, ask in quotes:
+                    iv = implied_vol(cp, adj, o["strike"], t, (bid + ask) / 2)
+                    if not iv:
+                        continue
+                    oi = o.get("openInterest")
+                    data["options"].append({
+                        "option": o["contractSymbol"], "bid": bid, "ask": ask, "iv": iv,
+                        "delta": bs(cp, adj, o["strike"], t, iv)[1],
+                        "open_interest": 0 if oi is None or oi != oi else oi,  # NaN -> 0
+                    })
+            return {"timestamp": when.isoformat(sep=" ", timespec="seconds"), "data": data}
+        except Exception:
+            time.sleep(3 * (attempt + 1))  # rate limits and transient blocks: back off and retry
     return None
 
 
@@ -184,7 +278,9 @@ def quadrant(skew: float, ret: float) -> str:
 def load_prior(date: str, lookback: int) -> tuple[str | None, dict]:
     """Most recent snapshot at least `lookback` calendar days older than `date`."""
     cutoff = (dt.date.fromisoformat(date) - dt.timedelta(days=lookback)).isoformat()
-    files = sorted(p for p in HIST.glob("*.json") if p.stem <= cutoff)
+    # Nothing older than three lookbacks: a change against a stale snapshot (e.g. across an outage) is not a weekly change.
+    floor = (dt.date.fromisoformat(date) - dt.timedelta(days=3 * lookback)).isoformat()
+    files = sorted(p for p in HIST.glob("*.json") if floor <= p.stem <= cutoff)
     if not files:
         return None, {}
     return files[-1].stem, json.loads(files[-1].read_text())
@@ -207,11 +303,16 @@ def main() -> int:
     indices = cfg["indices"]
     universe = (watch if args.quick else sorted(set(watch) | bench)) + indices
 
-    print(f"Fetching {len(universe)} option chains from CBOE...", flush=True)
+    today = session_date()
+    if not today:
+        # Fail in seconds, not after retrying 150 names against a feed that is down or blocking us.
+        print("ABORT: options feed unreachable (could not read SPY's chain) - keeping previous data.")
+        return 1
+    print(f"Fetching {len(universe)} option chains from Yahoo (session {today})...", flush=True)
     t0 = time.time()
 
     def one(sym: str) -> dict:
-        raw = fetch_chain(sym)
+        raw = fetch_chain(sym, today, cfg)
         if not raw:
             return {"t": sym, "ok": False, "why": "chain unavailable"}
         try:

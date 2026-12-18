@@ -108,7 +108,7 @@
     <h2>How this is made</h2>
     <ul class="plain">
       <li><strong>Skew</strong> = (25-delta put IV − 25-delta call IV) ÷ at-the-money IV, on the standard monthly expiry 25–60 days out. Positive means protection is bid; negative means upside is bid.</li>
-      <li><strong>Options data:</strong> Cboe delayed quotes (per-contract implied volatility and delta, about 15 minutes delayed). <strong>Prices, volume, earnings dates:</strong> Yahoo Finance. Both are free and unofficial, with no uptime guarantee.</li>
+      <li><strong>Options data:</strong> Yahoo Finance delayed option quotes; implied volatility and delta are computed from each contract's bid/ask (Black-Scholes). <strong>Prices, volume, earnings dates:</strong> Yahoo Finance. Free and unofficial, with no uptime guarantee.</li>
       <li><strong>Sector rank</strong> compares a name only with its own sector group. <strong>Δ skew</strong> compares with the snapshot at least five days older, and stays blank until that history exists — the level is structural, the change is the signal.</li>
       <li><strong>Index put/call ratios are deliberately not shown</strong>: they depend almost entirely on which strikes are counted.</li>
       <li><strong>Earnings inside the expiry</strong> are flagged <span class="tag ev">EVT</span> — elevated IV there is event premium, not sentiment.</li>

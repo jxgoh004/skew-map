@@ -28,8 +28,8 @@ Change them deliberately and rarely — moving a dial makes older snapshots inco
 
 ## Cost
 
-Zero. Options data comes from Cboe's delayed quote feed (per-contract IV and delta, ~15 minutes
-delayed); prices, volume and earnings dates come from Yahoo Finance via `yfinance`. Both are free but
+Zero. Everything comes from Yahoo Finance via `yfinance`: option bid/ask (delayed; implied volatility
+and delta are solved from them in `build_data.py`), prices, volume and earnings dates. It is free but
 unofficial: no uptime guarantee, and intended for personal use. The site is static files.
 
 `.github/workflows/daily.yml` is an optional free automation: push this folder to a GitHub repo, enable
